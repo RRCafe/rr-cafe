@@ -1,10 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useCallback } from 'react';
 import { supabase } from '../lib/supabase';
-import { UtensilsCrossed, Plus, Trash2, X, Image as ImageIcon, Pencil, Check, Search } from 'lucide-react';
+import { CACHE_KEYS, getCached, setCached } from '../lib/offlineCache';
+import { UtensilsCrossed, Plus, Trash2, X, Image as ImageIcon, Pencil, Check, Search, Camera, Upload } from 'lucide-react';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { CustomDropdown } from '../components/CustomDropdown';
-
-let cached_items: any = null;
 
 interface MenuItem {
   id: string;
@@ -17,15 +16,58 @@ interface MenuItem {
 }
 
 const BUSINESS_TYPES = ['cafe', 'ice cream'];
+const STORAGE_BUCKET = 'menu-items';
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
-let cachedMenuItems: MenuItem[] = [];
+function validateImageFile(file: File): string | null {
+  if (!file.type.startsWith('image/')) {
+    return 'Please select a valid image file (PNG, JPG, WEBP, or GIF).';
+  }
+  if (file.size > MAX_IMAGE_BYTES) {
+    return 'Image size must be 5MB or less.';
+  }
+  return null;
+}
+
+function buildMenuImageFileName(itemName: string, file: File): string {
+  const slug = itemName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40) || 'menu-item';
+
+  const rawExt = file.name.includes('.') ? file.name.split('.').pop() : '';
+  let ext = (rawExt || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!ext) {
+    const mimeExt = file.type.split('/')[1]?.split('+')[0]?.toLowerCase() || 'jpg';
+    ext = mimeExt === 'jpeg' ? 'jpg' : mimeExt;
+  }
+
+  const rand = Math.random().toString(36).slice(2, 7);
+  return `${slug}-${Date.now()}-${rand}.${ext}`;
+}
+
+function extractStoragePathFromUrl(imageUrl: string | null): string | null {
+  if (!imageUrl) return null;
+  const marker = `/storage/v1/object/public/${STORAGE_BUCKET}/`;
+  const idx = imageUrl.indexOf(marker);
+  let path = idx !== -1 ? imageUrl.slice(idx + marker.length) : imageUrl.split('/').pop() || '';
+  path = path.split('?')[0].trim();
+  if (!path) return null;
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
+}
+
 export default function MenuManager() {
-  const [items, setItems] = useState<MenuItem[]>(cachedMenuItems);
-  const [loading, setLoading] = useState(true);
+  const [items, setItems] = useState<MenuItem[]>(() => getCached(CACHE_KEYS.MENU_ITEMS, []));
+  const [loading, setLoading] = useState(() => getCached(CACHE_KEYS.MENU_ITEMS, []).length === 0);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  
-  // Form state
+
+  // Add Item Form state
   const [newItemName, setNewItemName] = useState('');
   const [newItemPrice, setNewItemPrice] = useState('');
   const [newItemVeg, setNewItemVeg] = useState(true);
@@ -33,35 +75,47 @@ export default function MenuManager() {
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  
+
+  // Edit Existing Item Image Modal state
+  const [editingImageItem, setEditingImageItem] = useState<MenuItem | null>(null);
+  const [editImageFile, setEditImageFile] = useState<File | null>(null);
+  const [editPreviewUrl, setEditPreviewUrl] = useState<string | null>(null);
+  const [isUpdatingImage, setIsUpdatingImage] = useState(false);
+
   // UI states
   const [modalConfig, setModalConfig] = useState({ isOpen: false, title: '', message: '', isError: false });
   const [editingPriceId, setEditingPriceId] = useState<string | null>(null);
   const [editingPriceValue, setEditingPriceValue] = useState<string>('');
-  const [confirmDelete, setConfirmDelete] = useState<{ id: string, imageUrl: string | null } | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<{ id: string; name: string; imageUrl: string | null } | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
 
-
-  useEffect(() => {
-    if (cached_items) {
-      setItems(cached_items);
-      fetchItems();
-    } else {
-      fetchItems();
-    }
-
-
-  }, []);
-
-  const fetchItems = async () => {
-    if (cachedMenuItems.length === 0) setLoading(true);
-      const { data, error } = await supabase.from('menu_items').select('*').order('name');
+  const fetchItems = useCallback(async () => {
+    const { data, error } = await supabase.from('menu_items').select('*').order('name');
     if (!error && data) {
-      cached_items = data;
-      cachedMenuItems = data;
-        setItems(data);
+      setItems(data);
+      setCached(CACHE_KEYS.MENU_ITEMS, data);
     }
     setLoading(false);
-  };
+  }, []);
+
+  useEffect(() => {
+    fetchItems();
+  }, [fetchItems]);
+
+  // Revoke temporary blob object URLs on change/unmount
+  useEffect(() => {
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [previewUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (editPreviewUrl && editPreviewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(editPreviewUrl);
+      }
+    };
+  }, [editPreviewUrl]);
 
   const handleSavePrice = async (id: string) => {
     const newPrice = parseFloat(editingPriceValue);
@@ -69,67 +123,199 @@ export default function MenuManager() {
       setModalConfig({ isOpen: true, title: 'Error', message: 'Invalid price', isError: true });
       return;
     }
-    
+
     const { error } = await supabase.from('menu_items').update({ price: newPrice }).eq('id', id);
     if (!error) {
       setEditingPriceId(null);
       fetchItems();
     } else {
-      setModalConfig({ isOpen: true, title: 'Error', message: 'Failed to update price', isError: true });
+      setModalConfig({ isOpen: true, title: 'Error', message: 'Failed to update price: ' + error.message, isError: true });
     }
   };
 
   const toggleAvailability = async (id: string, currentStatus: boolean) => {
-    await supabase.from('menu_items').update({ is_available: !currentStatus }).eq('id', id);
+    const { error } = await supabase.from('menu_items').update({ is_available: !currentStatus }).eq('id', id);
+    if (error) {
+      setModalConfig({ isOpen: true, title: 'Error', message: 'Failed to update availability: ' + error.message, isError: true });
+      return;
+    }
     fetchItems();
   };
 
   const deleteItem = async (id: string, imageUrl: string | null) => {
-    await supabase.from('menu_items').delete().eq('id', id);
-    if (imageUrl) {
-      const fileName = imageUrl.split('/').pop();
-      if (fileName) {
-        await supabase.storage.from('menu-items').remove([fileName]);
+    setIsDeleting(true);
+    try {
+      const { data, error } = await supabase.rpc('delete_menu_item_safe', { p_item_id: id });
+      if (error) throw error;
+
+      const resultRow = Array.isArray(data) ? data[0] : data;
+      const deletedImageUrl = resultRow?.image_url || imageUrl;
+      const storagePath = extractStoragePathFromUrl(deletedImageUrl);
+      if (storagePath) {
+        const { error: storageErr } = await supabase.storage.from(STORAGE_BUCKET).remove([storagePath]);
+        if (storageErr) {
+          console.warn('Could not delete menu item image from storage:', storageErr);
+        }
       }
+
+      await fetchItems();
+      setModalConfig({
+        isOpen: true,
+        title: 'Deleted',
+        message: 'Menu item removed successfully. Any past order history for this item is marked as "deleted".',
+        isError: false,
+      });
+    } catch (err: any) {
+      console.error('Failed to delete menu item:', err);
+      setModalConfig({
+        isOpen: true,
+        title: 'Delete Failed',
+        message: 'Could not delete menu item: ' + (err.message || 'Unknown error'),
+        isError: true,
+      });
+    } finally {
+      setIsDeleting(false);
     }
-    fetchItems();
   };
 
   const handleImageChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
       const file = e.target.files[0];
+      const errMsg = validateImageFile(file);
+      if (errMsg) {
+        setModalConfig({ isOpen: true, title: 'Invalid Image', message: errMsg, isError: true });
+        return;
+      }
       setImageFile(file);
       setPreviewUrl(URL.createObjectURL(file));
+    }
+  };
+
+  const openEditImageModal = (item: MenuItem) => {
+    setEditingImageItem(item);
+    setEditImageFile(null);
+    setEditPreviewUrl(item.image_url);
+  };
+
+  const closeEditImageModal = () => {
+    setEditingImageItem(null);
+    setEditImageFile(null);
+    setEditPreviewUrl(null);
+  };
+
+  const handleEditImageFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files.length > 0) {
+      const file = e.target.files[0];
+      const errMsg = validateImageFile(file);
+      if (errMsg) {
+        setModalConfig({ isOpen: true, title: 'Invalid Image', message: errMsg, isError: true });
+        return;
+      }
+      setEditImageFile(file);
+      setEditPreviewUrl(URL.createObjectURL(file));
+    }
+  };
+
+  const handleSaveItemImage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingImageItem || !editImageFile) return;
+
+    setIsUpdatingImage(true);
+    const newFileName = buildMenuImageFileName(editingImageItem.name, editImageFile);
+
+    try {
+      const { error: uploadError } = await supabase.storage
+        .from(STORAGE_BUCKET)
+        .upload(newFileName, editImageFile, {
+          contentType: editImageFile.type,
+          upsert: false,
+        });
+
+      if (uploadError) throw uploadError;
+
+      const { data: urlData } = supabase.storage.from(STORAGE_BUCKET).getPublicUrl(newFileName);
+      const newPublicUrl = urlData.publicUrl;
+
+      const { error: updateError } = await supabase
+        .from('menu_items')
+        .update({ image_url: newPublicUrl })
+        .eq('id', editingImageItem.id);
+
+      if (updateError) {
+        // Rollback uploaded file to prevent orphaned storage objects
+        await supabase.storage.from(STORAGE_BUCKET).remove([newFileName]);
+        throw updateError;
+      }
+
+      // Remove old image from storage if replacing an existing one
+      const oldStoragePath = extractStoragePathFromUrl(editingImageItem.image_url);
+      if (oldStoragePath && oldStoragePath !== newFileName) {
+        const { error: removeOldError } = await supabase.storage.from(STORAGE_BUCKET).remove([oldStoragePath]);
+        if (removeOldError) {
+          console.warn('Previous image cleanup skipped:', removeOldError);
+        }
+      }
+
+      closeEditImageModal();
+      await fetchItems();
+      setModalConfig({
+        isOpen: true,
+        title: 'Success',
+        message: 'Menu item image updated successfully!',
+        isError: false,
+      });
+    } catch (err: any) {
+      console.error('Failed to update item image:', err);
+      setModalConfig({
+        isOpen: true,
+        title: 'Upload Failed',
+        message: 'Could not update image: ' + (err.message || 'Unknown error'),
+        isError: true,
+      });
+    } finally {
+      setIsUpdatingImage(false);
     }
   };
 
   const handleAddItem = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSubmitting(true);
-    
-    let publicImageUrl = null;
 
-    if (imageFile) {
-      const fileExt = imageFile.name.split('.').pop();
-      const fileName = `${Math.random()}.${fileExt}`;
-      const { error: uploadError } = await supabase.storage.from('menu-items').upload(fileName, imageFile);
-      
-      if (!uploadError) {
-        const { data } = supabase.storage.from('menu-items').getPublicUrl(fileName);
+    let publicImageUrl: string | null = null;
+    let uploadedFileName: string | null = null;
+
+    try {
+      if (imageFile) {
+        uploadedFileName = buildMenuImageFileName(newItemName, imageFile);
+        const { error: uploadError } = await supabase.storage
+          .from(STORAGE_BUCKET)
+          .upload(uploadedFileName, imageFile, {
+            contentType: imageFile.type,
+            upsert: false,
+          });
+
+        if (uploadError) throw uploadError;
+
+        const { data } = supabase.storage.from(STORAGE_BUCKET).getPublicUrl(uploadedFileName);
         publicImageUrl = data.publicUrl;
       }
-    }
 
-    const { error } = await supabase.from('menu_items').insert({
-      name: newItemName,
-      price: parseFloat(newItemPrice),
-      is_veg: newItemVeg,
-      business_type: newItemBusiness,
-      is_available: true,
-      image_url: publicImageUrl
-    });
-    
-    if (!error) {
+      const { error } = await supabase.from('menu_items').insert({
+        name: newItemName.trim(),
+        price: parseFloat(newItemPrice),
+        is_veg: newItemVeg,
+        business_type: newItemBusiness,
+        is_available: true,
+        image_url: publicImageUrl,
+      });
+
+      if (error) {
+        if (uploadedFileName) {
+          await supabase.storage.from(STORAGE_BUCKET).remove([uploadedFileName]);
+        }
+        throw error;
+      }
+
       setModalConfig({ isOpen: true, title: 'Success', message: 'Menu item added successfully!', isError: false });
       setIsModalOpen(false);
       setNewItemName('');
@@ -137,13 +323,14 @@ export default function MenuManager() {
       setNewItemVeg(true);
       setNewItemBusiness('cafe');
       setImageFile(null);
-        setPreviewUrl(null);
-        fetchItems();
-    } else {
-      console.error(error);
-      setModalConfig({ isOpen: true, title: 'Error', message: 'Error adding item: ' + error.message, isError: true });
+      setPreviewUrl(null);
+      await fetchItems();
+    } catch (err: any) {
+      console.error(err);
+      setModalConfig({ isOpen: true, title: 'Error', message: 'Error adding item: ' + (err.message || 'Unknown error'), isError: true });
+    } finally {
+      setIsSubmitting(false);
     }
-    setIsSubmitting(false);
   };
 
   const filteredItems = items.filter(i => i.name.toLowerCase().includes(searchQuery.toLowerCase()));
@@ -157,7 +344,7 @@ export default function MenuManager() {
           </div>
           <h2 className="text-xl md:text-2xl font-bold text-gray-800 tracking-tight">Menu Manager</h2>
         </div>
-        <button 
+        <button
           onClick={() => setIsModalOpen(true)}
           className="flex items-center gap-2 bg-blue-600 text-white px-4 py-2.5 rounded-xl font-bold shadow-sm shadow-blue-500/30 hover:bg-blue-500 transition-all active:scale-95 text-sm md:text-base"
         >
@@ -169,9 +356,9 @@ export default function MenuManager() {
 
       <div className="bg-white border border-gray-200/60 shadow-sm rounded-2xl p-3 mb-6 shrink-0 flex items-center focus-within:ring-2 focus-within:ring-blue-500/20 focus-within:border-blue-500 transition-all">
         <Search className="w-5 h-5 text-gray-400 ml-2" />
-        <input 
-          type="text" 
-          placeholder="Search menu items..." 
+        <input
+          type="text"
+          placeholder="Search menu items..."
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
           className="flex-1 bg-transparent border-none outline-none px-3 py-1 text-gray-700 placeholder-gray-400"
@@ -193,27 +380,38 @@ export default function MenuManager() {
           ) : (
             filteredItems.map(item => (
               <div key={item.id} className="bg-white rounded-2xl p-4 shadow-sm border border-gray-100 flex gap-4">
-                {item.image_url ? (
-                  <img src={item.image_url} alt={item.name} className="w-20 h-20 object-cover rounded-xl shrink-0 border border-gray-100" />
-                ) : (
-                  <div className="w-20 h-20 bg-gray-50 rounded-xl shrink-0 flex items-center justify-center text-gray-300 border border-gray-100">
-                    <ImageIcon className="w-8 h-8" />
+                <button
+                  type="button"
+                  onClick={() => openEditImageModal(item)}
+                  title={item.image_url ? 'Change item image' : 'Add item image'}
+                  className="relative w-20 h-20 rounded-xl shrink-0 overflow-hidden border border-gray-100 group/img focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                >
+                  {item.image_url ? (
+                    <img src={item.image_url} alt={item.name} className="w-full h-full object-cover" />
+                  ) : (
+                    <div className="w-full h-full bg-gray-50 flex flex-col items-center justify-center text-gray-400 gap-1">
+                      <ImageIcon className="w-6 h-6" />
+                      <span className="text-[9px] font-semibold">Add Image</span>
+                    </div>
+                  )}
+                  <div className="absolute bottom-1 right-1 bg-black/60 text-white p-1 rounded-md">
+                    <Camera className="w-3 h-3" />
                   </div>
-                )}
+                </button>
                 <div className="flex-1 flex flex-col justify-center min-w-0">
                   <div className="flex items-start justify-between gap-2 mb-1">
                     <h3 className="font-bold text-gray-900 truncate leading-tight flex items-center gap-1.5">
                       <span className="text-xs">{item.is_veg ? '🟩' : '🟥'}</span>
                       {item.name}
                     </h3>
-                    <button 
+                    <button
                       onClick={() => toggleAvailability(item.id, item.is_available)}
                       className={`px-2.5 py-1 rounded-md text-[10px] font-bold uppercase tracking-wider shrink-0 transition-colors ${item.is_available ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}
                     >
                       {item.is_available ? 'In Stock' : 'Out'}
                     </button>
                   </div>
-                  
+
                   <div className="flex items-center gap-2 mb-3">
                     <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider bg-gray-100 px-2 py-0.5 rounded-md">{item.business_type}</span>
                   </div>
@@ -245,8 +443,8 @@ export default function MenuManager() {
                         </button>
                       </div>
                     )}
-                    
-                    <button onClick={() => setConfirmDelete({ id: item.id, imageUrl: item.image_url })} className="p-2 text-gray-400 hover:text-red-500 bg-gray-50 rounded-lg transition-colors">
+
+                    <button onClick={() => setConfirmDelete({ id: item.id, name: item.name, imageUrl: item.image_url })} className="p-2 text-gray-400 hover:text-red-500 bg-gray-50 rounded-lg transition-colors">
                       <Trash2 className="w-4 h-4" />
                     </button>
                   </div>
@@ -278,13 +476,23 @@ export default function MenuManager() {
                 filteredItems.map((item) => (
                   <tr key={item.id} className="border-b border-gray-100 hover:bg-gray-50/80 transition-colors group">
                     <td className="p-4 flex justify-center">
-                      {item.image_url ? (
-                        <img src={item.image_url} alt={item.name} className="w-12 h-12 object-cover rounded-xl shadow-sm" />
-                      ) : (
-                        <div className="w-12 h-12 bg-gray-100 rounded-xl flex items-center justify-center text-gray-400">
-                          <ImageIcon size={20} />
+                      <button
+                        type="button"
+                        onClick={() => openEditImageModal(item)}
+                        title={item.image_url ? 'Click to replace image' : 'Click to add image'}
+                        className="relative w-12 h-12 rounded-xl overflow-hidden shadow-sm border border-gray-200/70 group/img cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                      >
+                        {item.image_url ? (
+                          <img src={item.image_url} alt={item.name} className="w-full h-full object-cover" />
+                        ) : (
+                          <div className="w-full h-full bg-gray-100 flex items-center justify-center text-gray-400">
+                            <ImageIcon size={20} />
+                          </div>
+                        )}
+                        <div className="absolute inset-0 bg-black/45 opacity-0 group-hover/img:opacity-100 transition-opacity flex items-center justify-center text-white">
+                          <Camera className="w-4 h-4" />
                         </div>
-                      )}
+                      </button>
                     </td>
                     <td className="p-4">
                       <div className="flex items-center gap-3">
@@ -331,8 +539,8 @@ export default function MenuManager() {
                       </button>
                     </td>
                     <td className="p-4 text-right pr-6">
-                      <button 
-                        onClick={() => setConfirmDelete({ id: item.id, imageUrl: item.image_url })}
+                      <button
+                        onClick={() => setConfirmDelete({ id: item.id, name: item.name, imageUrl: item.image_url })}
                         className="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-xl transition-all opacity-0 group-hover:opacity-100"
                       >
                         <Trash2 className="w-5 h-5" />
@@ -356,7 +564,7 @@ export default function MenuManager() {
                 <X className="w-5 h-5" />
               </button>
             </div>
-            
+
             <form onSubmit={handleAddItem} className="p-6 overflow-y-auto hide-scrollbar space-y-5">
               <div>
                 <label className="block text-sm font-semibold text-gray-700 mb-2">Item Name</label>
@@ -418,7 +626,7 @@ export default function MenuManager() {
                   {previewUrl ? (
                     <div className="absolute inset-0 w-full h-full bg-black/5 flex items-center justify-center group">
                       <img src={previewUrl} alt="Preview" className="w-full h-full object-cover" />
-                      <button 
+                      <button
                         type="button"
                         onClick={(e) => { e.preventDefault(); setImageFile(null); setPreviewUrl(null); }}
                         className="absolute top-2 right-2 bg-white/90 backdrop-blur-sm p-1.5 rounded-full text-gray-700 hover:bg-red-50 hover:text-red-600 shadow-sm transition-colors z-10"
@@ -436,7 +644,7 @@ export default function MenuManager() {
                         </label>
                         <p className="pl-1">or drag and drop</p>
                       </div>
-                      <p className="text-xs text-gray-500">PNG, JPG, GIF up to 5MB</p>
+                      <p className="text-xs text-gray-500">PNG, JPG, WEBP up to 5MB</p>
                     </div>
                   )}
                 </div>
@@ -460,14 +668,93 @@ export default function MenuManager() {
         </div>
       )}
 
+      {/* Update Existing Item Image Modal */}
+      {editingImageItem && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-3xl w-full max-w-md shadow-2xl overflow-hidden flex flex-col">
+            <div className="p-5 px-6 border-b border-gray-100 flex justify-between items-center bg-gray-50/60">
+              <div className="min-w-0 pr-3">
+                <h3 className="text-lg font-bold text-gray-900">
+                  {editingImageItem.image_url ? 'Update Item Image' : 'Add Item Image'}
+                </h3>
+                <p className="text-xs text-gray-500 font-medium truncate mt-0.5">{editingImageItem.name}</p>
+              </div>
+              <button
+                type="button"
+                onClick={closeEditImageModal}
+                disabled={isUpdatingImage}
+                className="p-2 hover:bg-gray-200 rounded-full transition-colors text-gray-500 shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveItemImage} className="p-6 space-y-5">
+              <div className="flex justify-center border-2 border-gray-200 border-dashed rounded-2xl bg-gray-50/50 relative overflow-hidden h-52">
+                {editPreviewUrl ? (
+                  <img src={editPreviewUrl} alt={editingImageItem.name} className="w-full h-full object-cover" />
+                ) : (
+                  <div className="flex flex-col items-center justify-center text-gray-400 gap-2">
+                    <ImageIcon className="w-12 h-12" />
+                    <span className="text-xs font-medium">No image uploaded yet</span>
+                  </div>
+                )}
+              </div>
+
+              <label
+                htmlFor="edit-item-image-upload"
+                className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl border border-blue-200 bg-blue-50/70 hover:bg-blue-100/70 text-blue-700 font-bold text-sm cursor-pointer transition-colors"
+              >
+                <Upload className="w-4 h-4" />
+                <span>{editImageFile ? 'Choose Different Image' : editingImageItem.image_url ? 'Select New Image to Replace' : 'Select Image to Upload'}</span>
+                <input
+                  id="edit-item-image-upload"
+                  type="file"
+                  accept="image/*"
+                  className="sr-only"
+                  onChange={handleEditImageFileChange}
+                />
+              </label>
+
+              <p className="text-[11px] text-gray-400 text-center">PNG, JPG, WEBP up to 5MB</p>
+
+              <div className="flex gap-3 pt-2 border-t border-gray-100">
+                <button
+                  type="button"
+                  onClick={closeEditImageModal}
+                  disabled={isUpdatingImage}
+                  className="flex-1 py-3 rounded-xl font-bold text-sm text-gray-600 bg-gray-100 hover:bg-gray-200 transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!editImageFile || isUpdatingImage}
+                  className="flex-1 flex items-center justify-center gap-2 py-3 rounded-xl font-bold text-sm text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 transition-all shadow-sm"
+                >
+                  {isUpdatingImage ? (
+                    <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                  ) : (
+                    editingImageItem.image_url ? 'Replace Image' : 'Save Image'
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Delete Confirmation Modal */}
       <ConfirmModal
         isOpen={!!confirmDelete}
         title="Delete Item"
-        message="Are you sure you want to delete this menu item? This action cannot be undone."
+        message={`Are you sure you want to delete "${confirmDelete?.name || 'this item'}"? Existing order records will be preserved and labeled "deleted".`}
         onConfirm={() => {
-          if (confirmDelete) deleteItem(confirmDelete.id, confirmDelete.imageUrl);
-          setConfirmDelete(null);
+          if (confirmDelete && !isDeleting) {
+            const target = confirmDelete;
+            setConfirmDelete(null);
+            deleteItem(target.id, target.imageUrl);
+          }
         }}
         onCancel={() => setConfirmDelete(null)}
         isDestructive={true}
@@ -481,10 +768,9 @@ export default function MenuManager() {
         onConfirm={() => setModalConfig(prev => ({ ...prev, isOpen: false }))}
         onCancel={() => setModalConfig(prev => ({ ...prev, isOpen: false }))}
         hideCancel={modalConfig.isError}
-        confirmText={modalConfig.isError ? "OK" : "Confirm"}
+        confirmText={modalConfig.isError ? 'OK' : 'Confirm'}
         isDestructive={modalConfig.isError}
       />
     </div>
   );
 }
-

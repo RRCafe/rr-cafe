@@ -17,11 +17,22 @@ export interface ReceiptData {
   createdAt: string;
   orderType: string;
   paymentMethod: string;
+  customerName?: string | null;
+  customerPhone?: string | null;
   items: ReceiptItem[];
   total: number;
   packagingFee: number;
   grandTotal: number;
   totalItems: number;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 interface ReceiptModalProps {
@@ -94,11 +105,21 @@ export function ReceiptModal({ data, onClose }: ReceiptModalProps) {
 
   // Exact HTML and CSS matching receipt.html with zero styling alterations on desktop
   const getPrintHtml = (isMobile = isAndroidOrMobile) => {
+    const cleanCustomerName = (data.customerName || '').trim();
+    const cleanCustomerPhone = (data.customerPhone || '').trim();
+    const customerInfoHtml = (cleanCustomerName || cleanCustomerPhone)
+      ? `<div class="customer-info">${
+          cleanCustomerName ? `<div class="customer-line">Name: ${escapeHtml(cleanCustomerName)}</div>` : ''
+        }${
+          cleanCustomerPhone ? `<div class="customer-line">Phone: ${escapeHtml(cleanCustomerPhone)}</div>` : ''
+        }</div>`
+      : '';
+
     const itemsHtml = data.items
       .map(
         item => `
                 <tr>
-                    <td class="col-item">${item.name}</td>
+                    <td class="col-item">${escapeHtml(item.name)}</td>
                     <td class="col-qty">${item.quantity}x ₹${item.price}</td>
                     <td class="col-amt">₹${(item.price * item.quantity).toFixed(2)}</td>
                 </tr>`
@@ -242,6 +263,20 @@ ${isMobile ? `
   display: flex;
   justify-content: space-between;
 }
+.customer-info {
+  font-size: 8px;
+  margin: 2px 0;
+  line-height: 1.3;
+  width: 100%;
+  overflow: hidden;
+}
+.customer-line {
+  width: 100%;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: clip;
+}
 .summary-row {
   margin-bottom: 2px;
   line-height: 1.3;
@@ -322,6 +357,7 @@ ${isMobile ? `
         </div>
 
         <div class="divider"></div>
+        ${customerInfoHtml}
         <div class="meta-details">
             <span>${dateStr}</span>
             <span>${timeStr}</span>

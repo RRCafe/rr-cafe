@@ -74,11 +74,20 @@ function getDateRangeFilter(range: DateRange, customStart: string, customEnd: st
     start.setHours(0, 0, 0, 0);
     return { start, end };
   } else {
+    const fallbackStart = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
     return {
-      start: customStart ? new Date(customStart + 'T00:00:00') : new Date(now.setDate(1)),
-      end: customEnd ? new Date(customEnd + 'T23:59:59') : end,
+      start: customStart ? new Date(customStart + 'T00:00:00') : fallbackStart,
+      end: customEnd ? new Date(customEnd + 'T23:59:59.999') : end,
     };
   }
+}
+
+function toLocalDateKey(isoStr: string): string {
+  const d = new Date(isoStr);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
 }
 
 function formatCurrency(value: number) {
@@ -86,7 +95,11 @@ function formatCurrency(value: number) {
 }
 
 function formatDate(dateStr: string) {
-  return new Date(dateStr).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+  return new Date(dateStr + (dateStr.length === 10 ? 'T00:00:00' : '')).toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
 }
 
 export default function OrderReport() {
@@ -100,25 +113,54 @@ export default function OrderReport() {
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
 
   useEffect(() => {
+    let isCancelled = false;
+
+    const fetchOrders = async () => {
+      setLoading(true);
+      const { start, end } = getDateRangeFilter(dateRange, customStart, customEnd);
+      const startIso = start.toISOString();
+      const endIso = end.toISOString();
+
+      // Paginate in 1,000-row batches so >1000 orders in any period are never truncated by PostgREST
+      const pageSize = 1000;
+      const allOrders: Order[] = [];
+      let from = 0;
+
+      while (!isCancelled) {
+        const { data, error } = await supabase
+          .from('orders')
+          .select(`
+            id, created_at, order_type, grand_total, source, status,
+            order_items(quantity, unit_price, total_price, menu_item_id, item_name)
+          `)
+          .eq('status', 'delivered')
+          .gte('created_at', startIso)
+          .lte('created_at', endIso)
+          .order('created_at', { ascending: false })
+          .range(from, from + pageSize - 1);
+
+        if (error) {
+          console.error('Error fetching report orders:', error);
+          break;
+        }
+
+        const batch = (data as Order[]) || [];
+        allOrders.push(...batch);
+        if (batch.length < pageSize) break;
+        from += pageSize;
+      }
+
+      if (!isCancelled) {
+        setOrders(allOrders);
+        setLoading(false);
+      }
+    };
+
     fetchOrders();
-  }, []);
-
-  const fetchOrders = async () => {
-    setLoading(true);
-    const { data, error } = await supabase
-      .from('orders')
-      .select(`
-        id, created_at, order_type, grand_total, source, status,
-        order_items(quantity, unit_price, total_price, menu_item_id, item_name)
-      `)
-      .eq('status', 'delivered')
-      .order('created_at', { ascending: false });
-
-    if (!error && data) {
-      setOrders(data as Order[]);
-    }
-    setLoading(false);
-  };
+    return () => {
+      isCancelled = true;
+    };
+  }, [dateRange, customStart, customEnd]);
 
   // Filtered orders
   const filteredOrders = useMemo(() => {
@@ -142,7 +184,7 @@ export default function OrderReport() {
     const map: Record<string, { name: string; qty: number; revenue: number }> = {};
     filteredOrders.forEach(order => {
       (order.order_items || []).forEach(item => {
-        const key = item.item_name || item.menu_item_id;
+        const key = item.item_name || item.menu_item_id || 'deleted';
         if (!map[key]) map[key] = { name: key, qty: 0, revenue: 0 };
         map[key].qty += item.quantity;
         map[key].revenue += item.total_price;
@@ -153,11 +195,11 @@ export default function OrderReport() {
 
   const mostOrderedItem = itemSales[0]?.name ?? '—';
 
-  // Daily revenue
+  // Daily revenue (grouped in local calendar date)
   const dailyData = useMemo(() => {
     const map: Record<string, { date: string; orders: number; revenue: number }> = {};
     filteredOrders.forEach(order => {
-      const d = order.created_at.slice(0, 10);
+      const d = toLocalDateKey(order.created_at);
       if (!map[d]) map[d] = { date: d, orders: 0, revenue: 0 };
       map[d].orders += 1;
       map[d].revenue += order.grand_total || 0;

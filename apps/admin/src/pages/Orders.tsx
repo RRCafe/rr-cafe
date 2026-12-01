@@ -23,6 +23,9 @@ interface Order {
   picked_up_at?: string;
   delivered_at?: string;
   order_number?: string;
+  customer_name?: string | null;
+  customer_phone?: string | null;
+  packaging_fee?: number | null;
   customer: { name: string; phone: string } | null;
   partner: { name: string; phone_number: string; current_lat?: number; current_lng?: number } | null;
   payments?: { razorpay_order_id: string, razorpay_payment_id: string, payment_method: string }[];
@@ -30,7 +33,9 @@ interface Order {
 
 interface OrderItem {
   id: string;
-  menu_items?: { name: string, is_veg: boolean };
+  item_name?: string | null;
+  menu_item_id?: string | null;
+  menu_items?: { name: string, is_veg: boolean } | null;
   quantity: number;
   unit_price: number;
   total_price: number;
@@ -139,8 +144,13 @@ export default function Orders() {
 
   const filteredOrders = orders.filter(o => {
     const idNum = o.order_number || getShortOrderId(o.id);
-    return o.id.toLowerCase().includes(searchQuery.toLowerCase()) || 
-           idNum.toLowerCase().includes(searchQuery.toLowerCase());
+    const q = searchQuery.toLowerCase();
+    const custName = (o.customer?.name || o.customer_name || '').toLowerCase();
+    const custPhone = (o.customer?.phone || o.customer_phone || '').toLowerCase();
+    return o.id.toLowerCase().includes(q) ||
+           idNum.toLowerCase().includes(q) ||
+           custName.includes(q) ||
+           custPhone.includes(q);
   });
 
   useEffect(() => {
@@ -152,28 +162,43 @@ export default function Orders() {
     
     const fetchOrders = async () => {
     if (cachedOrders.length === 0) setLoading(true);
-      const { data, error } = await supabase
-      .from('orders')
-      .select(`
-        id, created_at, status, order_type, grand_total, partner_commission, owner_platform_fee, source, delivery_address, delivery_lat, delivery_lng, delivery_partner_id, picked_up_at, delivered_at,
-        customer(name, phone),
-        partner:delivery_partners(name, phone_number, current_lat, current_lng),
-        payments(razorpay_order_id, razorpay_payment_id, payment_method)
-      `)
-      .order('created_at', { ascending: false });
+    const pageSize = 1000;
+    const allRows: any[] = [];
+    let from = 0;
 
-    if (!error && data) {
-      const formattedData = data.map((d: any) => ({
-        ...d,
-        customer: d.customer || null,
-        partner: d.partner || null,
-      }));
-      setOrders(formattedData); setCached(CACHE_KEYS.ORDERS_HISTORY, formattedData, 100);
-      setLoading(false);
-      return formattedData;
+    while (true) {
+      const { data, error } = await supabase
+        .from('orders')
+        .select(`
+          id, created_at, status, order_type, grand_total, packaging_fee, partner_commission, owner_platform_fee, source, delivery_address, delivery_lat, delivery_lng, delivery_partner_id, picked_up_at, delivered_at, customer_name, customer_phone,
+          customer(name, phone),
+          partner:delivery_partners(name, phone_number, current_lat, current_lng),
+          payments(razorpay_order_id, razorpay_payment_id, payment_method)
+        `)
+        .order('created_at', { ascending: false })
+        .range(from, from + pageSize - 1);
+
+      if (error) {
+        console.error('Error fetching order history:', error);
+        setLoading(false);
+        return null;
+      }
+
+      if (data) allRows.push(...data);
+      if (!data || data.length < pageSize) break;
+      from += pageSize;
     }
+
+    const formattedData = allRows.map((d: any) => ({
+      ...d,
+      customer: d.customer || null,
+      partner: d.partner || null,
+    }));
+    cachedOrders = formattedData;
+    setOrders(formattedData);
+    setCached(CACHE_KEYS.ORDERS_HISTORY, formattedData, 100);
     setLoading(false);
-    return null;
+    return formattedData;
   };
 
   const viewOrderDetails = async (order: Order) => {
@@ -182,7 +207,7 @@ export default function Orders() {
     setModalLoading(true);
     const { data, error } = await supabase
       .from('order_items')
-      .select('id, quantity, unit_price, total_price, menu_items(name, is_veg)')
+      .select('id, item_name, menu_item_id, quantity, unit_price, total_price, menu_items(name, is_veg)')
       .eq('order_id', order.id);
     
     if (!error && data) {
@@ -234,7 +259,7 @@ export default function Orders() {
         <div className="relative w-full md:w-80">
           <input
             type="text"
-            placeholder="Search Order ID..."
+            placeholder="Search Order ID, name, or phone..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             className="w-full pl-10 pr-4 py-2.5 bg-white border border-gray-200 rounded-xl shadow-sm focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all text-sm"
@@ -274,7 +299,7 @@ export default function Orders() {
                   <div className="flex flex-col gap-1">
                     <span className="text-xs font-semibold text-gray-500 uppercase tracking-wider">{order.order_type.replace('_', ' ')}</span>
                     <span className="text-sm font-medium text-gray-700 truncate max-w-[150px]">
-                      {order.customer ? order.customer.name : 'Walk-in Customer'}
+                      {order.customer?.name || order.customer_name || 'Walk-in Customer'}
                     </span>
                   </div>
                   <span className="font-black text-gray-900 text-lg">₹{order.grand_total}</span>
@@ -312,8 +337,10 @@ export default function Orders() {
                       <div className="text-gray-400">{formatTime(order.created_at)}</div>
                     </td>
                     <td className="p-4">
-                      <div className="font-medium text-gray-800">{order.customer?.name || 'Walk-in'}</div>
-                      {order.customer?.phone && <div className="text-xs text-gray-500">{order.customer.phone}</div>}
+                      <div className="font-medium text-gray-800">{order.customer?.name || order.customer_name || 'Walk-in'}</div>
+                      {(order.customer?.phone || order.customer_phone) && (
+                        <div className="text-xs text-gray-500">{order.customer?.phone || order.customer_phone}</div>
+                      )}
                     </td>
                     <td className="p-4">
                       <span className="text-xs font-semibold text-gray-600 uppercase tracking-wider bg-gray-100 px-2 py-1 rounded-md">{order.order_type.replace('_', ' ')}</span>
@@ -417,8 +444,12 @@ export default function Orders() {
                             <span className="font-semibold text-gray-800 bg-gray-100 text-xs px-1.5 py-0.5 rounded h-max">{item.quantity}x</span>
                             <div className="flex flex-col">
                               <span className="font-medium text-gray-900 text-sm leading-tight flex items-center gap-1.5">
-                                <span className="text-[10px]">{item.menu_items?.is_veg ? '🟩' : '🟥'}</span>
-                                {item.menu_items?.name || 'Unknown Item'}
+                                {item.menu_items ? (
+                                  <span className="text-[10px]">{item.menu_items.is_veg ? '🟩' : '🟥'}</span>
+                                ) : (
+                                  <span className="text-[10px] font-bold uppercase tracking-wider bg-red-50 text-red-600 px-1.5 py-0.5 rounded">Deleted</span>
+                                )}
+                                {item.menu_items?.name || item.item_name || 'deleted'}
                               </span>
                               <span className="text-xs text-gray-500 font-medium mt-0.5">₹{item.unit_price} each</span>
                             </div>
@@ -444,13 +475,17 @@ export default function Orders() {
                     <UserIcon className="w-5 h-5 text-blue-500" />
                     Customer Details
                   </h4>
-                  {selectedOrder.customer ? (
+                  {selectedOrder.customer || selectedOrder.customer_name || selectedOrder.customer_phone ? (
                     <div className="space-y-3">
-                      <p className="font-bold text-gray-900 text-lg">{selectedOrder.customer.name}</p>
-                      <p className="text-gray-600 font-medium flex items-center gap-2 text-sm">
-                        <Phone className="w-4 h-4 text-gray-400" />
-                        {selectedOrder.customer.phone}
+                      <p className="font-bold text-gray-900 text-lg">
+                        {selectedOrder.customer?.name || selectedOrder.customer_name || 'Walk-in Customer'}
                       </p>
+                      {(selectedOrder.customer?.phone || selectedOrder.customer_phone) && (
+                        <p className="text-gray-600 font-medium flex items-center gap-2 text-sm">
+                          <Phone className="w-4 h-4 text-gray-400" />
+                          {selectedOrder.customer?.phone || selectedOrder.customer_phone}
+                        </p>
+                      )}
                       {selectedOrder.order_type === 'delivery' && (
                         <div className="flex items-start gap-2 mt-2 pt-3 border-t border-gray-50">
                           <MapPin className="w-4 h-4 text-red-500 mt-0.5 shrink-0" />
@@ -526,14 +561,19 @@ export default function Orders() {
             createdAt: selectedOrder.created_at,
             orderType: selectedOrder.order_type,
             paymentMethod: selectedOrder.payments?.[0]?.payment_method || (selectedOrder.order_type === 'delivery' ? 'upi' : 'cash'),
+            customerName: selectedOrder.customer?.name || selectedOrder.customer_name || null,
+            customerPhone: selectedOrder.customer?.phone || selectedOrder.customer_phone || null,
             items: selectedOrderItems.map(item => ({
               id: item.id,
-              name: item.menu_items?.name || 'Item',
+              name: item.menu_items?.name || item.item_name || 'deleted',
               price: item.unit_price,
               quantity: item.quantity,
             })),
             total: selectedOrderItems.reduce((s, i) => s + (i.unit_price * i.quantity), 0),
-            packagingFee: Math.max(0, Number((selectedOrder.grand_total - selectedOrderItems.reduce((s, i) => s + (i.unit_price * i.quantity), 0)).toFixed(2))),
+            packagingFee:
+              selectedOrder.packaging_fee !== undefined && selectedOrder.packaging_fee !== null
+                ? Number(selectedOrder.packaging_fee)
+                : Math.max(0, Number((selectedOrder.grand_total - selectedOrderItems.reduce((s, i) => s + (i.unit_price * i.quantity), 0)).toFixed(2))),
             grandTotal: selectedOrder.grand_total,
             totalItems: selectedOrderItems.reduce((s, i) => s + i.quantity, 0),
           }}
