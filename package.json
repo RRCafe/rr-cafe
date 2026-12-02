@@ -13,6 +13,7 @@
   },
   "packageManager": "npm@10.8.2",
   "devDependencies": {
-    "serve": "^14.2.6"
+    "serve": "^14.2.6",
+    "supabase": "^3.5.0"
   }
 }
