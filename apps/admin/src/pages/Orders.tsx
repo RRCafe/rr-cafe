@@ -1,8 +1,8 @@
 import { CACHE_KEYS, getCached, setCached } from '../lib/offlineCache';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef, useCallback } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
 import { supabase } from '../lib/supabase';
-import { History, Search, MapPin, X, ExternalLink, Bike, Receipt, ShoppingBag, Truck, Calendar, Phone, Package, Map as MapIcon, BarChart2, Printer } from 'lucide-react';
+import { History, Search, MapPin, X, ExternalLink, Bike, Receipt, ShoppingBag, Truck, Calendar, Phone, Package, Map as MapIcon, BarChart2, Printer, Loader2 } from 'lucide-react';
 import { APIProvider, Map, AdvancedMarker } from '@vis.gl/react-google-maps';
 import { DirectionsRoute } from '../components/DirectionsRoute';
 import { ReceiptModal } from '../components/ReceiptModal';
@@ -35,6 +35,7 @@ interface OrderItem {
   id: string;
   item_name?: string | null;
   menu_item_id?: string | null;
+  is_takeaway?: boolean;
   menu_items?: { name: string, is_veg: boolean } | null;
   quantity: number;
   unit_price: number;
@@ -119,28 +120,151 @@ function LiveDeliveryMap({
   );
 }
 
+const PAGE_SIZE = 50;
+const ORDERS_SELECT = `
+  id, created_at, status, order_type, grand_total, packaging_fee, partner_commission, owner_platform_fee, source, delivery_address, delivery_lat, delivery_lng, delivery_partner_id, picked_up_at, delivered_at, customer_name, customer_phone,
+  customer(name, phone),
+  partner:delivery_partners(name, phone_number, current_lat, current_lng),
+  payments(razorpay_order_id, razorpay_payment_id, payment_method)
+`;
+
+function formatOrderRow(d: any): Order {
+  return {
+    ...d,
+    customer: d.customer || null,
+    partner: d.partner || null,
+  };
+}
+
 let cachedOrders: Order[] = getCached(CACHE_KEYS.ORDERS_HISTORY, []);
+
 export default function Orders() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [orders, setOrders] = useState<Order[]>(cachedOrders);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => cachedOrders.length === 0);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(true);
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [selectedOrderItems, setSelectedOrderItems] = useState<OrderItem[]>([]);
   const [modalLoading, setModalLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [showOrderReceipt, setShowOrderReceipt] = useState(false);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const isFetchingRef = useRef(false);
+  const ordersLengthRef = useRef(orders.length);
+  ordersLengthRef.current = orders.length;
   const mapKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
 
+  const viewOrderDetails = useCallback(async (order: Order) => {
+    setSearchParams({ order_id: order.id });
+    setSelectedOrder(order);
+    setModalLoading(true);
+    const { data, error } = await supabase
+      .from('order_items')
+      .select('id, item_name, menu_item_id, is_takeaway, quantity, unit_price, total_price, menu_items(name, is_veg)')
+      .eq('order_id', order.id);
+
+    if (!error && data) {
+      setSelectedOrderItems(data as any);
+    }
+    setModalLoading(false);
+  }, [setSearchParams]);
+
+  const fetchOrdersPage = useCallback(async (offset: number, append: boolean): Promise<Order[] | null> => {
+    if (isFetchingRef.current) return null;
+    isFetchingRef.current = true;
+
+    if (append) {
+      setLoadingMore(true);
+    } else if (cachedOrders.length === 0) {
+      setLoading(true);
+    }
+
+    try {
+      const { data, error } = await supabase
+        .from('orders')
+        .select(ORDERS_SELECT)
+        .order('created_at', { ascending: false })
+        .range(offset, offset + PAGE_SIZE - 1);
+
+      if (error) {
+        console.error('Error fetching order history:', error);
+        return null;
+      }
+
+      const formattedData = (data || []).map(formatOrderRow);
+      setHasMore(formattedData.length === PAGE_SIZE);
+
+      if (append) {
+        setOrders(prev => {
+          const existingIds = new Set(prev.map(o => o.id));
+          const uniqueNext = formattedData.filter(o => !existingIds.has(o.id));
+          return [...prev, ...uniqueNext];
+        });
+      } else {
+        cachedOrders = formattedData;
+        setOrders(formattedData);
+        setCached(CACHE_KEYS.ORDERS_HISTORY, formattedData, PAGE_SIZE);
+      }
+
+      return formattedData;
+    } finally {
+      setLoading(false);
+      setLoadingMore(false);
+      isFetchingRef.current = false;
+    }
+  }, []);
+
   useEffect(() => {
-    fetchOrders().then((allOrders) => {
+    fetchOrdersPage(0, false).then(async (firstPage) => {
       const orderId = searchParams.get('order_id');
-      if (orderId && allOrders) {
-        const found = allOrders.find((o: any) => o.id === orderId);
-        if (found) viewOrderDetails(found);
+      if (!orderId) return;
+      const found = firstPage?.find((o: Order) => o.id === orderId);
+      if (found) {
+        viewOrderDetails(found);
+      } else {
+        const { data } = await supabase
+          .from('orders')
+          .select(ORDERS_SELECT)
+          .eq('id', orderId)
+          .maybeSingle();
+        if (data) viewOrderDetails(formatOrderRow(data));
       }
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Load next 50 orders when scrolling to bottom
+  const handleLoadMore = useCallback(() => {
+    if (!hasMore || loading || loadingMore || isFetchingRef.current || searchQuery.trim() !== '') return;
+    fetchOrdersPage(ordersLengthRef.current, true);
+  }, [hasMore, loading, loadingMore, searchQuery, fetchOrdersPage]);
+
+  useEffect(() => {
+    const target = loadMoreRef.current;
+    if (!target || !hasMore || searchQuery.trim() !== '') return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          handleLoadMore();
+        }
+      },
+      { root: null, rootMargin: '120px', threshold: 0 }
+    );
+
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [hasMore, searchQuery, handleLoadMore, orders.length]);
+
+  const handleContainerScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 140) {
+      handleLoadMore();
+    }
+  };
 
   const filteredOrders = orders.filter(o => {
     const idNum = o.order_number || getShortOrderId(o.id);
@@ -154,67 +278,11 @@ export default function Orders() {
   });
 
   useEffect(() => {
-      const orderId = searchParams.get('order_id');
-      if (!orderId && selectedOrder) {
-        setSelectedOrder(null);
-      }
-    }, [searchParams]);
-    
-    const fetchOrders = async () => {
-    if (cachedOrders.length === 0) setLoading(true);
-    const pageSize = 1000;
-    const allRows: any[] = [];
-    let from = 0;
-
-    while (true) {
-      const { data, error } = await supabase
-        .from('orders')
-        .select(`
-          id, created_at, status, order_type, grand_total, packaging_fee, partner_commission, owner_platform_fee, source, delivery_address, delivery_lat, delivery_lng, delivery_partner_id, picked_up_at, delivered_at, customer_name, customer_phone,
-          customer(name, phone),
-          partner:delivery_partners(name, phone_number, current_lat, current_lng),
-          payments(razorpay_order_id, razorpay_payment_id, payment_method)
-        `)
-        .order('created_at', { ascending: false })
-        .range(from, from + pageSize - 1);
-
-      if (error) {
-        console.error('Error fetching order history:', error);
-        setLoading(false);
-        return null;
-      }
-
-      if (data) allRows.push(...data);
-      if (!data || data.length < pageSize) break;
-      from += pageSize;
+    const orderId = searchParams.get('order_id');
+    if (!orderId && selectedOrder) {
+      setSelectedOrder(null);
     }
-
-    const formattedData = allRows.map((d: any) => ({
-      ...d,
-      customer: d.customer || null,
-      partner: d.partner || null,
-    }));
-    cachedOrders = formattedData;
-    setOrders(formattedData);
-    setCached(CACHE_KEYS.ORDERS_HISTORY, formattedData, 100);
-    setLoading(false);
-    return formattedData;
-  };
-
-  const viewOrderDetails = async (order: Order) => {
-    setSearchParams({ order_id: order.id });
-    setSelectedOrder(order);
-    setModalLoading(true);
-    const { data, error } = await supabase
-      .from('order_items')
-      .select('id, item_name, menu_item_id, quantity, unit_price, total_price, menu_items(name, is_veg)')
-      .eq('order_id', order.id);
-    
-    if (!error && data) {
-      setSelectedOrderItems(data as any);
-    }
-    setModalLoading(false);
-  };
+  }, [searchParams, selectedOrder]);
 
   const closeModal = () => {
       setSearchParams({}, { replace: true });
@@ -268,7 +336,11 @@ export default function Orders() {
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto hide-scrollbar">
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleContainerScroll}
+        className="flex-1 overflow-y-auto hide-scrollbar"
+      >
         {/* Mobile View: Cards */}
         <div className="md:hidden space-y-4">
           {loading ? (
@@ -365,6 +437,19 @@ export default function Orders() {
             </tbody>
           </table>
         </div>
+
+        {/* Infinite Scroll Sentinel & Loading State */}
+        <div ref={loadMoreRef} className="py-5 flex items-center justify-center">
+          {loadingMore && (
+            <div className="flex items-center gap-2 text-blue-600 font-semibold text-sm bg-white px-4 py-2 rounded-full shadow-sm border border-gray-100">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Loading more orders...</span>
+            </div>
+          )}
+          {!loading && !loadingMore && !hasMore && orders.length > 0 && !searchQuery && (
+            <p className="text-xs text-gray-400 font-medium">All {orders.length} orders loaded</p>
+          )}
+        </div>
       </div>
 
       {/* Expanded Order View Modal */}
@@ -450,6 +535,9 @@ export default function Orders() {
                                   <span className="text-[10px] font-bold uppercase tracking-wider bg-red-50 text-red-600 px-1.5 py-0.5 rounded">Deleted</span>
                                 )}
                                 {item.menu_items?.name || item.item_name || 'deleted'}
+                                {(item.is_takeaway ?? (selectedOrder.order_type === 'dine_out')) && (
+                                  <span className="text-[10px] font-bold text-orange-600 bg-orange-50 px-1.5 py-0.5 rounded">(T)</span>
+                                )}
                               </span>
                               <span className="text-xs text-gray-500 font-medium mt-0.5">₹{item.unit_price} each</span>
                             </div>
@@ -568,12 +656,16 @@ export default function Orders() {
               name: item.menu_items?.name || item.item_name || 'deleted',
               price: item.unit_price,
               quantity: item.quantity,
+              isTakeaway: Boolean(item.is_takeaway ?? (selectedOrder.order_type === 'dine_out')),
             })),
             total: selectedOrderItems.reduce((s, i) => s + (i.unit_price * i.quantity), 0),
             packagingFee:
               selectedOrder.packaging_fee !== undefined && selectedOrder.packaging_fee !== null
                 ? Number(selectedOrder.packaging_fee)
                 : Math.max(0, Number((selectedOrder.grand_total - selectedOrderItems.reduce((s, i) => s + (i.unit_price * i.quantity), 0)).toFixed(2))),
+            takeawayCount: selectedOrderItems
+              .filter(item => Boolean(item.is_takeaway ?? (selectedOrder.order_type === 'dine_out')))
+              .reduce((s, i) => s + i.quantity, 0),
             grandTotal: selectedOrder.grand_total,
             totalItems: selectedOrderItems.reduce((s, i) => s + i.quantity, 0),
           }}

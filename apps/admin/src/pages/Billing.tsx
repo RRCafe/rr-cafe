@@ -14,7 +14,9 @@ interface MenuItem {
 }
 
 interface CartItem extends MenuItem {
+  lineId: string;
   quantity: number;
+  isTakeaway: boolean;
 }
 
 interface PricingConfig {
@@ -40,9 +42,17 @@ function loadBillingDraft(): BillingDraft {
     const raw = localStorage.getItem(BILLING_DRAFT_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
+      const loadedOrderType = parsed.orderType === 'dine_out' ? 'dine_out' : 'dine_in';
+      const loadedCart: CartItem[] = Array.isArray(parsed.cart)
+        ? parsed.cart.map((c: any) => ({
+            ...c,
+            lineId: typeof c.lineId === 'string' && c.lineId ? c.lineId : crypto.randomUUID(),
+            isTakeaway: typeof c.isTakeaway === 'boolean' ? c.isTakeaway : loadedOrderType === 'dine_out',
+          }))
+        : [];
       return {
-        cart: Array.isArray(parsed.cart) ? parsed.cart : [],
-        orderType: parsed.orderType === 'dine_out' ? 'dine_out' : 'dine_in',
+        cart: loadedCart,
+        orderType: loadedOrderType,
         paymentMethod: parsed.paymentMethod === 'direct_qr' ? 'direct_qr' : 'cash',
         customerName: typeof parsed.customerName === 'string' ? parsed.customerName : '',
         customerPhone: typeof parsed.customerPhone === 'string' ? parsed.customerPhone : '',
@@ -95,6 +105,7 @@ export default function Billing() {
   const [searchQuery, setSearchQuery] = useState('');
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const searchRef = useRef<HTMLDivElement>(null);
+  const lastItemTapRef = useRef<{ lineId: string; time: number } | null>(null);
 
   useEffect(() => {
     fetchItems();
@@ -194,20 +205,29 @@ export default function Billing() {
   );
 
   const addToCart = (item: MenuItem) => {
+    const defaultTakeaway = orderType === 'dine_out';
     setCart(prev => {
-      const existing = prev.find(i => i.id === item.id);
+      const existing = prev.find(i => i.id === item.id && i.isTakeaway === defaultTakeaway);
       if (existing) {
-        return prev.map(i => i.id === item.id ? { ...i, quantity: i.quantity + 1 } : i);
+        return prev.map(i => i.lineId === existing.lineId ? { ...i, quantity: i.quantity + 1 } : i);
       }
-      return [...prev, { ...item, quantity: 1 }];
+      return [
+        ...prev,
+        {
+          ...item,
+          lineId: crypto.randomUUID(),
+          quantity: 1,
+          isTakeaway: defaultTakeaway,
+        },
+      ];
     });
     setSearchQuery('');
     setIsDropdownOpen(false);
   };
 
-  const updateQuantity = (id: string, delta: number) => {
+  const updateQuantity = (lineId: string, delta: number) => {
     setCart(prev => prev.map(item => {
-      if (item.id === id) {
+      if (item.lineId === lineId) {
         const newQ = item.quantity + delta;
         return newQ > 0 ? { ...item, quantity: newQ } : item;
       }
@@ -215,18 +235,53 @@ export default function Billing() {
     }).filter(item => item.quantity > 0));
   };
 
-  const setQuantity = (id: string, value: number) => {
+  const setQuantity = (lineId: string, value: number) => {
     if (value < 0 || isNaN(value)) return;
     setCart(prev => prev.map(item => {
-      if (item.id === id) {
+      if (item.lineId === lineId) {
         return value === 0 ? { ...item, quantity: 0 } : { ...item, quantity: value };
       }
       return item;
     }).filter(item => item.quantity > 0));
   };
 
-  const removeFromCart = (id: string) => {
-    setCart(prev => prev.filter(item => item.id !== id));
+  const removeFromCart = (lineId: string) => {
+    setCart(prev => prev.filter(item => item.lineId !== lineId));
+  };
+
+  const toggleItemTakeaway = (lineId: string) => {
+    setCart(prev => prev.map(item => (
+      item.lineId === lineId ? { ...item, isTakeaway: !item.isTakeaway } : item
+    )));
+  };
+
+  // Duplicate item right below itself with inverted takeaway checkbox and quantity 1
+  const handleItemNameClick = (lineId: string) => {
+    const now = Date.now();
+    const prevTap = lastItemTapRef.current;
+    if (prevTap && prevTap.lineId === lineId && now - prevTap.time < 350) {
+      lastItemTapRef.current = null;
+      setCart(prev => {
+        const idx = prev.findIndex(i => i.lineId === lineId);
+        if (idx === -1) return prev;
+        const source = prev[idx];
+        const duplicated: CartItem = {
+          ...source,
+          lineId: crypto.randomUUID(),
+          quantity: 1,
+          isTakeaway: !source.isTakeaway,
+        };
+        return [...prev.slice(0, idx + 1), duplicated, ...prev.slice(idx + 1)];
+      });
+    } else {
+      lastItemTapRef.current = { lineId, time: now };
+    }
+  };
+
+  const handleOrderTypeChange = (nextType: 'dine_in' | 'dine_out') => {
+    setOrderType(nextType);
+    const shouldCheckAll = nextType === 'dine_out';
+    setCart(prev => prev.map(item => ({ ...item, isTakeaway: shouldCheckAll })));
   };
 
   const resetBillDraft = () => {
@@ -247,11 +302,23 @@ export default function Billing() {
 
   const total = Number(cart.reduce((sum, item) => sum + (item.price * item.quantity), 0).toFixed(2));
   const totalItems = cart.reduce((sum, item) => sum + item.quantity, 0);
+  const takeawayQtyCount = cart
+    .filter(item => item.isTakeaway)
+    .reduce((sum, item) => sum + item.quantity, 0);
 
-  const packagingFee = orderType === 'dine_out'
+  // Sync effective order type with checked items (dine_out if all checked, dine_in if none checked)
+  const effectiveOrderType: 'dine_in' | 'dine_out' =
+    cart.length > 0 && cart.every(i => i.isTakeaway)
+      ? 'dine_out'
+      : cart.length > 0 && cart.every(i => !i.isTakeaway)
+        ? 'dine_in'
+        : orderType;
+
+  // Apply packaging fees strictly to checked takeaway items
+  const packagingFee = takeawayQtyCount > 0
     ? Number(
         (pricingConfig?.packaging_fee_type === 'per_item'
-          ? (pricingConfig?.packaging_fee || 0) * totalItems
+          ? (pricingConfig?.packaging_fee || 0) * takeawayQtyCount
           : (pricingConfig?.packaging_fee || 0)
         ).toFixed(2)
       )
@@ -262,15 +329,22 @@ export default function Billing() {
   const billSignature = useMemo(
     () =>
       JSON.stringify({
-        items: cart.map(i => ({ id: i.id, name: i.name, price: i.price, quantity: i.quantity })),
-        orderType,
+        items: cart.map(i => ({
+          lineId: i.lineId,
+          id: i.id,
+          name: i.name,
+          price: i.price,
+          quantity: i.quantity,
+          isTakeaway: i.isTakeaway,
+        })),
+        orderType: effectiveOrderType,
         paymentMethod,
         customerName: customerName.trim(),
         customerPhone: customerPhone.trim(),
         packagingFee,
         grandTotal,
       }),
-    [cart, orderType, paymentMethod, customerName, customerPhone, packagingFee, grandTotal]
+    [cart, effectiveOrderType, paymentMethod, customerName, customerPhone, packagingFee, grandTotal]
   );
 
   const isReadyToCheckout = cart.length > 0 && printedSignature !== null && printedSignature === billSignature;
@@ -289,18 +363,20 @@ export default function Billing() {
     setReceiptData({
       orderId: orderIdDisplay,
       createdAt: nowIso,
-      orderType,
+      orderType: effectiveOrderType,
       paymentMethod,
       customerName: customerName.trim() || null,
       customerPhone: customerPhone.trim() || null,
       items: cart.map(item => ({
-        id: item.id,
+        id: item.lineId,
         name: item.name,
         price: item.price,
         quantity: item.quantity,
+        isTakeaway: item.isTakeaway,
       })),
       total,
       packagingFee,
+      takeawayCount: takeawayQtyCount,
       grandTotal,
       totalItems,
     });
@@ -323,7 +399,7 @@ export default function Billing() {
         .insert({
           id: orderUuid,
           status: 'delivered',
-          order_type: orderType,
+          order_type: effectiveOrderType,
           grand_total: grandTotal,
           items_subtotal: total,
           packaging_fee: packagingFee,
@@ -342,6 +418,7 @@ export default function Billing() {
         order_id: orderData.id,
         menu_item_id: item.id,
         item_name: item.name,
+        is_takeaway: item.isTakeaway,
         quantity: item.quantity,
         unit_price: item.price,
         total_price: item.price * item.quantity,
@@ -471,28 +548,49 @@ export default function Billing() {
               </div>
             ) : (
               <div className="space-y-3">
-                {cart.map((item) => (
-                  <div key={item.id} className="bg-white p-3 rounded-xl shadow-sm border border-gray-100 flex flex-col gap-3">
-                    <div className="flex justify-between items-start">
-                      <div className="flex items-start gap-2">
+                {cart.map((item, index) => (
+                  <div key={item.lineId} className="bg-white p-3 rounded-xl shadow-sm border border-gray-100 flex flex-col gap-3">
+                    <div className="flex justify-between items-start gap-2">
+                      <div className="flex items-start gap-2 min-w-0">
+                        <span className="text-xs font-bold text-gray-400 mt-0.5">{index + 1}.</span>
                         <span className="text-xs mt-0.5">{item.is_veg ? '🟩' : '🟥'}</span>
-                        <div className="flex flex-col">
-                          <span className="font-semibold text-gray-800 text-sm leading-tight">{item.name}</span>
+                        <div className="flex flex-col min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => handleItemNameClick(item.lineId)}
+                            title="Double-tap to duplicate item"
+                            className="text-left font-semibold text-gray-800 text-sm leading-tight select-none cursor-pointer hover:text-blue-600 transition-colors"
+                          >
+                            {item.name}
+                            {item.isTakeaway && (
+                              <span className="ml-1.5 text-[10px] font-bold text-orange-600 bg-orange-50 px-1.5 py-0.5 rounded">(T)</span>
+                            )}
+                          </button>
                           <span className="text-xs text-gray-500 mt-0.5">₹{item.price} per item</span>
                         </div>
                       </div>
-                      <button onClick={() => removeFromCart(item.id)} className="p-1.5 text-gray-400 hover:text-red-500 bg-gray-50 rounded-lg">
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button onClick={() => removeFromCart(item.lineId)} className="p-1.5 text-gray-400 hover:text-red-500 bg-gray-50 rounded-lg">
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                        <input
+                          type="checkbox"
+                          checked={item.isTakeaway}
+                          onChange={() => toggleItemTakeaway(item.lineId)}
+                          title="Takeaway packaging"
+                          aria-label={`Takeaway packaging for ${item.name}`}
+                          className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer accent-blue-600"
+                        />
+                      </div>
                     </div>
 
                     <div className="flex items-center justify-between pt-2 border-t border-gray-50">
                       <div className="flex items-center gap-1 bg-gray-50 p-1 rounded-lg border border-gray-100">
-                        <button onClick={() => updateQuantity(item.id, -1)} className="p-1.5 text-gray-500 hover:text-blue-600 hover:bg-white rounded-md shadow-sm transition-all active:scale-95">
+                        <button onClick={() => updateQuantity(item.lineId, -1)} className="p-1.5 text-gray-500 hover:text-blue-600 hover:bg-white rounded-md shadow-sm transition-all active:scale-95">
                           <Minus className="w-4 h-4" />
                         </button>
                         <span className="w-8 text-center font-bold text-sm text-gray-800">{item.quantity}</span>
-                        <button onClick={() => updateQuantity(item.id, 1)} className="p-1.5 text-gray-500 hover:text-blue-600 hover:bg-white rounded-md shadow-sm transition-all active:scale-95">
+                        <button onClick={() => updateQuantity(item.lineId, 1)} className="p-1.5 text-gray-500 hover:text-blue-600 hover:bg-white rounded-md shadow-sm transition-all active:scale-95">
                           <Plus className="w-4 h-4" />
                         </button>
                       </div>
@@ -514,7 +612,7 @@ export default function Billing() {
                   <th className="p-4 font-semibold text-gray-500 text-sm uppercase tracking-wider text-right w-24">Price</th>
                   <th className="p-4 font-semibold text-gray-500 text-sm uppercase tracking-wider text-center w-36">Quantity</th>
                   <th className="p-4 font-semibold text-gray-500 text-sm uppercase tracking-wider text-right w-28">Total</th>
-                  <th className="p-4 font-semibold text-gray-500 text-sm uppercase tracking-wider text-center w-16"></th>
+                  <th className="p-4 font-semibold text-gray-500 text-sm uppercase tracking-wider text-center w-24"></th>
                 </tr>
               </thead>
               <tbody>
@@ -530,40 +628,60 @@ export default function Billing() {
                   </tr>
                 ) : (
                   cart.map((item, index) => (
-                    <tr key={item.id} className="border-b border-gray-50 hover:bg-gray-50/80 transition-colors group">
+                    <tr key={item.lineId} className="border-b border-gray-50 hover:bg-gray-50/80 transition-colors group">
                       <td className="p-4 text-gray-400 text-sm font-medium">{index + 1}</td>
                       <td className="p-4 font-semibold text-gray-700">
                         <div className="flex items-center gap-2.5">
                           <span className="text-sm shadow-sm rounded-md bg-white p-0.5">{item.is_veg ? '🟩' : '🟥'}</span>
-                          {item.name}
+                          <button
+                            type="button"
+                            onClick={() => handleItemNameClick(item.lineId)}
+                            title="Double-click to duplicate below"
+                            className="text-left font-semibold text-gray-700 hover:text-blue-600 transition-colors cursor-pointer select-none"
+                          >
+                            {item.name}
+                            {item.isTakeaway && (
+                              <span className="ml-1.5 text-[11px] font-bold text-orange-600 bg-orange-50 px-1.5 py-0.5 rounded">(T)</span>
+                            )}
+                          </button>
                         </div>
                       </td>
                       <td className="p-4 text-right font-medium text-gray-500">₹{item.price}</td>
                       <td className="p-4">
                         <div className="flex items-center justify-center gap-1 border border-gray-200 rounded-xl bg-gray-50 p-1 w-[104px] mx-auto transition-colors focus-within:border-blue-400 focus-within:ring-2 focus-within:ring-blue-100">
-                          <button onClick={() => updateQuantity(item.id, -1)} className="p-1.5 text-gray-500 hover:text-blue-600 hover:bg-white rounded-lg shadow-sm transition-all">
+                          <button onClick={() => updateQuantity(item.lineId, -1)} className="p-1.5 text-gray-500 hover:text-blue-600 hover:bg-white rounded-lg shadow-sm transition-all">
                             <Minus className="w-4 h-4" />
                           </button>
                           <input
                             type="number"
                             value={item.quantity}
-                            onChange={(e) => setQuantity(item.id, parseInt(e.target.value) || 0)}
+                            onChange={(e) => setQuantity(item.lineId, parseInt(e.target.value) || 0)}
                             className="w-8 text-center font-bold text-sm bg-transparent outline-none appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                             min="1"
                           />
-                          <button onClick={() => updateQuantity(item.id, 1)} className="p-1.5 text-gray-500 hover:text-blue-600 hover:bg-white rounded-lg shadow-sm transition-all">
+                          <button onClick={() => updateQuantity(item.lineId, 1)} className="p-1.5 text-gray-500 hover:text-blue-600 hover:bg-white rounded-lg shadow-sm transition-all">
                             <Plus className="w-4 h-4" />
                           </button>
                         </div>
                       </td>
                       <td className="p-4 text-right font-bold text-gray-800 text-lg">₹{item.price * item.quantity}</td>
                       <td className="p-4 text-center">
-                        <button
-                          onClick={() => removeFromCart(item.id)}
-                          className="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-xl transition-all opacity-0 group-hover:opacity-100"
-                        >
-                          <Trash2 className="w-5 h-5" />
-                        </button>
+                        <div className="flex items-center justify-center gap-2">
+                          <button
+                            onClick={() => removeFromCart(item.lineId)}
+                            className="p-2 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-xl transition-all opacity-0 group-hover:opacity-100"
+                          >
+                            <Trash2 className="w-5 h-5" />
+                          </button>
+                          <input
+                            type="checkbox"
+                            checked={item.isTakeaway}
+                            onChange={() => toggleItemTakeaway(item.lineId)}
+                            title="Takeaway packaging"
+                            aria-label={`Takeaway packaging for ${item.name}`}
+                            className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer accent-blue-600 transition-all opacity-0 group-hover:opacity-100"
+                          />
+                        </div>
                       </td>
                     </tr>
                   ))
@@ -588,7 +706,7 @@ export default function Billing() {
               <div className="bg-gray-100 p-1.5 rounded-xl flex gap-1 relative">
                 <button
                   type="button"
-                  onClick={() => setOrderType('dine_in')}
+                  onClick={() => handleOrderTypeChange('dine_in')}
                   className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold transition-all duration-200 ${
                     orderType === 'dine_in' ? 'bg-white text-gray-800 shadow-sm' : 'text-gray-500 hover:text-gray-700'
                   }`}
@@ -598,7 +716,7 @@ export default function Billing() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setOrderType('dine_out')}
+                  onClick={() => handleOrderTypeChange('dine_out')}
                   className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold transition-all duration-200 ${
                     orderType === 'dine_out' ? 'bg-white text-gray-800 shadow-sm' : 'text-gray-500 hover:text-gray-700'
                   }`}
@@ -683,24 +801,23 @@ export default function Billing() {
               <div className="w-full">
                 <p className="text-gray-500 font-medium text-sm mb-1">Subtotal ({totalItems} items)</p>
                 <div className="text-2xl font-black tracking-tight">₹{total}</div>
-                {orderType === 'dine_out' && packagingFee > 0 && (
+                {packagingFee > 0 && (
                   <div className="flex items-center justify-between text-sm text-gray-600 mt-2">
                     <span>
                       Packaging Fee (
                       {pricingConfig?.packaging_fee_type === 'per_item'
-                        ? `₹${pricingConfig.packaging_fee} × ${totalItems} ${totalItems === 1 ? 'item' : 'items'}`
-                        : 'per order'}
+                        ? `₹${pricingConfig.packaging_fee} × ${takeawayQtyCount}`
+                        : `x${takeawayQtyCount} per order`}
                       )
                     </span>
                     <span className="font-semibold ml-4">+₹{packagingFee}</span>
                   </div>
                 )}
-                {orderType === 'dine_out' && packagingFee > 0 && (
+                {packagingFee > 0 ? (
                   <div className="text-3xl font-black tracking-tight mt-2 text-blue-700">
                     ₹{grandTotal} <span className="text-sm font-medium text-gray-500">total</span>
                   </div>
-                )}
-                {(orderType === 'dine_in' || packagingFee === 0) && (
+                ) : (
                   <div className="text-4xl font-black tracking-tight mt-1">₹{grandTotal}</div>
                 )}
               </div>

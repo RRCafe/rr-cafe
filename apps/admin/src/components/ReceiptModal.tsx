@@ -10,6 +10,7 @@ export interface ReceiptItem {
   name: string;
   price: number;
   quantity: number;
+  isTakeaway?: boolean;
 }
 
 export interface ReceiptData {
@@ -22,6 +23,7 @@ export interface ReceiptData {
   items: ReceiptItem[];
   total: number;
   packagingFee: number;
+  takeawayCount?: number;
   grandTotal: number;
   totalItems: number;
 }
@@ -115,14 +117,24 @@ export function ReceiptModal({ data, onClose }: ReceiptModalProps) {
         }</div>`
       : '';
 
+    const takeawayCount =
+      typeof data.takeawayCount === 'number'
+        ? data.takeawayCount
+        : data.items.filter(i => i.isTakeaway).reduce((s, i) => s + i.quantity, 0);
+
     const itemsHtml = data.items
       .map(
-        item => `
+        item => {
+          const displayName = item.isTakeaway && !item.name.endsWith(' (T)')
+            ? `${item.name} (T)`
+            : item.name;
+          return `
                 <tr>
-                    <td class="col-item">${escapeHtml(item.name)}</td>
+                    <td class="col-item">${escapeHtml(displayName)}</td>
                     <td class="col-qty">${item.quantity}x ₹${item.price}</td>
                     <td class="col-amt">₹${(item.price * item.quantity).toFixed(2)}</td>
-                </tr>`
+                </tr>`;
+        }
       )
       .join('');
 
@@ -389,7 +401,7 @@ ${isMobile ? `
           data.packagingFee > 0
             ? `
         <div class="summary-row">
-            <span>Packaging Fee</span>
+            <span>Packaging Fee${takeawayCount > 0 ? ` x${takeawayCount}` : ''}</span>
             <span>₹${data.packagingFee.toFixed(2)}</span>
         </div>`
             : ''
@@ -802,6 +814,112 @@ ${isMobile ? `
     }
   };
 
+  // Format complete receipt (excluding logo) using WhatsApp markdown (*bold* and ```monospace table```)
+  const formatWhatsAppReceipt = (): string => {
+    const cleanName = (data.customerName || '').trim();
+    const cleanPhone = (data.customerPhone || '').trim();
+    const takeawayCount =
+      typeof data.takeawayCount === 'number'
+        ? data.takeawayCount
+        : data.items.filter(i => i.isTakeaway).reduce((s, i) => s + i.quantity, 0);
+
+    const colItemW = 14;
+    const colQtyW = 9;
+    const colAmtW = 9;
+    const lineWidth = colItemW + colQtyW + colAmtW;
+    const dashed = '-'.repeat(lineWidth);
+    const solid = '='.repeat(lineWidth);
+
+    const wrapText = (text: string, width: number): string[] => {
+      if (text.length <= width) return [text];
+      const words = text.split(' ');
+      const lines: string[] = [];
+      let current = '';
+      for (const word of words) {
+        if (!current) {
+          if (word.length <= width) {
+            current = word;
+          } else {
+            for (let i = 0; i < word.length; i += width) {
+              lines.push(word.slice(i, i + width));
+            }
+          }
+        } else if (current.length + 1 + word.length <= width) {
+          current += ' ' + word;
+        } else {
+          lines.push(current);
+          if (word.length <= width) {
+            current = word;
+          } else {
+            for (let i = 0; i < word.length; i += width) {
+              lines.push(word.slice(i, i + width));
+            }
+            current = '';
+          }
+        }
+      }
+      if (current) lines.push(current);
+      return lines;
+    };
+
+    const tableRows: string[] = [];
+    tableRows.push(`${'ITEM'.padEnd(colItemW)}${'QTY'.padStart(colQtyW - 1)} ${'AMT'.padStart(colAmtW)}`);
+    tableRows.push(dashed);
+
+    for (const item of data.items) {
+      const itemName = item.isTakeaway && !item.name.endsWith(' (T)') ? `${item.name} (T)` : item.name;
+      const qtyText = `${item.quantity}x₹${item.price}`;
+      const amtText = `₹${(item.price * item.quantity).toFixed(2)}`;
+      const wrapped = wrapText(itemName, colItemW - 1);
+      wrapped.forEach((part, idx) => {
+        if (idx === 0) {
+          tableRows.push(
+            `${part.padEnd(colItemW)}${qtyText.padStart(colQtyW - 1)} ${amtText.padStart(colAmtW)}`
+          );
+        } else {
+          tableRows.push(part);
+        }
+      });
+    }
+
+    const lines: string[] = [
+      `*RR Cafe* (${formattedOrderId})`,
+      `Victoria Rd, Kulasekharapatnam - 628206`,
+      `Phone no: 9003244241`,
+    ];
+
+    if (cleanName) lines.push(`Name: ${cleanName}`);
+    if (cleanPhone) lines.push(`Phone: ${cleanPhone}`);
+
+    lines.push(`${dateStr} | ${timeStr} | ${orderTypeStr} | ${paymentMethodStr}`);
+    lines.push('```');
+    lines.push(...tableRows);
+    lines.push(dashed);
+    lines.push(`Items: ${data.totalItems}`.padEnd(14) + `Subtotal: ₹${data.total.toFixed(2)}`.padStart(lineWidth - 14));
+    if (data.packagingFee > 0) {
+      const pkgLabel = `Packaging Fee${takeawayCount > 0 ? ` x${takeawayCount}` : ''}`;
+      lines.push(pkgLabel.padEnd(20) + `₹${data.packagingFee.toFixed(2)}`.padStart(lineWidth - 20));
+    }
+    lines.push(solid);
+    lines.push('TOTAL'.padEnd(10) + `₹${data.grandTotal.toFixed(2)}`.padStart(lineWidth - 10));
+    lines.push(solid);
+    lines.push('```');
+    lines.push(`*TOTAL: ₹${data.grandTotal.toFixed(2)}*`);
+    lines.push(`Thank You! Visit us again :)`);
+
+    return lines.join('\n');
+  };
+
+  const handleSendWhatsApp = () => {
+    const rawDigits = (data.customerPhone || '').replace(/\D/g, '');
+    const formattedPhone = rawDigits.length === 10 ? `91${rawDigits}` : rawDigits;
+    const encodedText = encodeURIComponent(formatWhatsAppReceipt());
+    const url = formattedPhone
+      ? `https://web.whatsapp.com/send?phone=${formattedPhone}&text=${encodedText}`
+      : `https://web.whatsapp.com/send?text=${encodedText}`;
+    window.open(url, '_blank', 'noopener,noreferrer');
+  };
+
   return (
     <div className="fixed inset-0 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 md:p-6 z-[80] overflow-y-auto">
       <div className="bg-white rounded-3xl shadow-2xl w-full max-w-sm sm:max-w-md flex flex-col my-auto max-h-[95vh] overflow-hidden border border-gray-100">
@@ -843,22 +961,33 @@ ${isMobile ? `
         </div>
 
         {/* Action Buttons */}
-        <div className="p-4 bg-white border-t border-gray-100 flex gap-2.5 shrink-0">
+        <div className="p-4 bg-white border-t border-gray-100 flex gap-2 shrink-0">
           <button
             onClick={handlePrint}
             disabled={isPrinting}
-            className="flex-1 flex items-center justify-center gap-2 py-3 rounded-xl font-bold text-sm bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/20 active:scale-[0.98] transition-all disabled:opacity-75"
+            className="flex-1 flex items-center justify-center gap-1.5 py-3 px-2 rounded-xl font-bold text-sm bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-600/20 active:scale-[0.98] transition-all disabled:opacity-75"
           >
-            {isPrinting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Printer className="w-4 h-4" />}
-            Print
+            {isPrinting ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Printer className="w-4 h-4 shrink-0" />}
+            <span>Print</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleSendWhatsApp}
+            title="Send via WhatsApp Web"
+            className="flex-1 flex items-center justify-center gap-1.5 py-3 px-2 rounded-xl font-bold text-sm bg-[#25D366] hover:bg-[#1ebe5d] text-white shadow-md shadow-green-600/20 active:scale-[0.98] transition-all"
+          >
+            <span>Send</span>
+            <svg viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4 shrink-0" aria-hidden="true">
+              <path d="M12.031 2c-5.516 0-9.969 4.453-9.969 9.969 0 1.766.469 3.484 1.344 5l-1.406 5.156 5.281-1.391c1.469.797 3.109 1.219 4.75 1.219 5.516 0 9.969-4.453 9.969-9.969S17.547 2 12.031 2zm5.813 14.125c-.25.703-1.438 1.344-2 1.422-.516.078-1.188.109-1.922-.125-.453-.141-1.031-.344-1.766-.656-3.094-1.344-5.109-4.484-5.266-4.688-.156-.203-1.266-1.688-1.266-3.219s.797-2.281 1.078-2.594c.281-.313.625-.391.828-.391.203 0 .406.016.594.016.188 0 .453-.078.703.531.266.625.891 2.172.969 2.328.078.156.125.344.031.547-.109.203-.156.328-.313.516-.156.188-.328.406-.469.547-.156.156-.313.328-.141.641.188.313.813 1.344 1.75 2.172 1.203 1.078 2.219 1.406 2.531 1.563.313.156.5.125.688-.078.188-.203.797-.938 1.016-1.266.203-.313.422-.266.703-.156.281.109 1.797.844 2.109 1s.516.234.594.359c.078.125.078.734-.172 1.438z" />
+            </svg>
           </button>
           <button
             onClick={handleDownloadPdf}
             disabled={isGeneratingPdf}
-            className="flex-1 flex items-center justify-center gap-2 py-3 rounded-xl font-bold text-sm bg-gray-100 hover:bg-gray-200 text-gray-800 active:scale-[0.98] transition-all disabled:opacity-75"
+            className="flex-1 flex items-center justify-center gap-1.5 py-3 px-2 rounded-xl font-bold text-sm bg-gray-100 hover:bg-gray-200 text-gray-800 active:scale-[0.98] transition-all disabled:opacity-75"
           >
-            {isGeneratingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-            Save PDF
+            {isGeneratingPdf ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : <Download className="w-4 h-4 shrink-0" />}
+            <span>Save PDF</span>
           </button>
         </div>
       </div>
