@@ -112,6 +112,41 @@ export default function OrderReport() {
   const [orderTypeFilter, setOrderTypeFilter] = useState<OrderTypeFilter>('all');
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
 
+  // Auto-redirect back to /admin/billing after 30 seconds of inactivity (no cursor movement / input / scroll)
+  useEffect(() => {
+    const INACTIVITY_TIMEOUT_MS = 30_000;
+    let timeoutId: ReturnType<typeof setTimeout>;
+
+    const resetTimer = () => {
+      clearTimeout(timeoutId);
+      timeoutId = setTimeout(() => {
+        navigate('/billing', { replace: true });
+      }, INACTIVITY_TIMEOUT_MS);
+    };
+
+    const activityEvents: (keyof WindowEventMap)[] = [
+      'mousemove',
+      'pointermove',
+      'mousedown',
+      'keydown',
+      'touchstart',
+      'wheel',
+      'scroll',
+    ];
+
+    resetTimer();
+    activityEvents.forEach(eventName => {
+      window.addEventListener(eventName, resetTimer, { passive: true, capture: true });
+    });
+
+    return () => {
+      clearTimeout(timeoutId);
+      activityEvents.forEach(eventName => {
+        window.removeEventListener(eventName, resetTimer, { capture: true });
+      });
+    };
+  }, [navigate]);
+
   useEffect(() => {
     let isCancelled = false;
 
